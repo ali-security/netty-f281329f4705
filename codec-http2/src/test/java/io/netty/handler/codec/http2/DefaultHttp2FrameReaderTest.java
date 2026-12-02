@@ -110,6 +110,138 @@ public class DefaultHttp2FrameReaderTest {
     }
 
     @Test
+    public void readHeaderFrameAndContinuationFrameExceedMax() throws Http2Exception {
+        frameReader = new DefaultHttp2FrameReader(new DefaultHttp2HeadersDecoder(true), 2);
+        final int streamId = 1;
+
+        final ByteBuf input = Unpooled.buffer();
+        try {
+            Http2Headers headers = new DefaultHttp2Headers()
+                    .authority("foo")
+                    .method("get")
+                    .path("/")
+                    .scheme("https");
+            writeHeaderFrame(input, streamId, headers,
+                    new Http2Flags().endOfHeaders(false).endOfStream(true));
+            writeContinuationFrame(input, streamId, new DefaultHttp2Headers().add("foo", "bar"),
+                    new Http2Flags().endOfHeaders(false));
+            writeContinuationFrame(input, streamId, new DefaultHttp2Headers().add("foo2", "bar2"),
+                    new Http2Flags().endOfHeaders(false));
+
+            Http2Exception ex = assertThrows(Http2Exception.class, new Executable() {
+                @Override
+                public void execute() throws Throwable {
+                    frameReader.readFrame(ctx, input, listener);
+                }
+            });
+            assertEquals(Http2Error.ENHANCE_YOUR_CALM, ex.error());
+        } finally {
+            input.release();
+        }
+    }
+
+    @Test
+    public void readHeaderFrameAndContinuationFrameDontExceedMax() throws Http2Exception {
+        frameReader = new DefaultHttp2FrameReader(new DefaultHttp2HeadersDecoder(true), 2);
+        final int streamId = 1;
+
+        final ByteBuf input = Unpooled.buffer();
+        try {
+            Http2Headers headers = new DefaultHttp2Headers()
+                    .authority("foo")
+                    .method("get")
+                    .path("/")
+                    .scheme("https");
+            writeHeaderFrame(input, streamId, headers,
+                    new Http2Flags().endOfHeaders(false).endOfStream(true));
+            writeContinuationFrame(input, streamId, new DefaultHttp2Headers().add("foo", "bar"),
+                    new Http2Flags().endOfHeaders(false));
+            frameReader.readFrame(ctx, input, listener);
+        } finally {
+            input.release();
+        }
+    }
+
+    @Test
+    public void readHeaderFrameAndZeroLengthContinuationFramesExceedDefaultMax() throws Http2Exception {
+        // frameReader was created with the default constructor, so the protection must be enabled by default.
+        final int streamId = 1;
+
+        final ByteBuf input = Unpooled.buffer();
+        try {
+            Http2Headers headers = new DefaultHttp2Headers()
+                    .authority("foo")
+                    .method("get")
+                    .path("/")
+                    .scheme("https");
+            writeHeaderFrame(input, streamId, headers,
+                    new Http2Flags().endOfHeaders(false).endOfStream(true));
+            // Flood the reader with empty CONTINUATION frames that never end the header block. Such frames do not
+            // grow the header block at all, so the max header list size can not protect against them.
+            for (int i = 0; i < 1000; i++) {
+                writeFrameHeader(input, 0, CONTINUATION, new Http2Flags().endOfHeaders(false), streamId);
+            }
+
+            Http2Exception ex = assertThrows(Http2Exception.class, new Executable() {
+                @Override
+                public void execute() throws Throwable {
+                    frameReader.readFrame(ctx, input, listener);
+                }
+            });
+            assertEquals(Http2Error.ENHANCE_YOUR_CALM, ex.error());
+            // HEADERS counts as the first small fragment, so the 16th CONTINUATION frame must be rejected.
+            assertEquals((1000 - Http2CodecUtil.DEFAULT_MAX_SMALL_CONTINUATION_FRAME) * FRAME_HEADER_LENGTH,
+                    input.readableBytes());
+            verify(listener, never()).onHeadersRead(eq(ctx), anyInt(), any(Http2Headers.class), anyInt(),
+                    anyBoolean());
+        } finally {
+            input.release();
+        }
+    }
+
+    @Test
+    public void readHeaderFrameAndLargeContinuationFramesAreNotCounted() throws Http2Exception {
+        // CONTINUATION frames of at least half of the minimum max frame size are not considered small, and so are
+        // bounded by the max header list size instead.
+        frameReader = new DefaultHttp2FrameReader(new DefaultHttp2HeadersDecoder(true, 1024 * 1024), 2);
+        final int streamId = 1;
+
+        final ByteBuf input = Unpooled.buffer();
+        try {
+            Http2Headers headers = new DefaultHttp2Headers()
+                    .authority("foo")
+                    .method("get")
+                    .path("/")
+                    .scheme("https");
+            ByteBuf headerBlock = Unpooled.buffer();
+            try {
+                hpackEncoder.encodeHeaders(streamId, headerBlock, headers, Http2HeadersEncoder.NEVER_SENSITIVE);
+                writeFrameHeader(input, headerBlock.readableBytes(), HEADERS,
+                        new Http2Flags().endOfHeaders(false).endOfStream(true), streamId);
+                input.writeBytes(headerBlock);
+            } finally {
+                headerBlock.release();
+            }
+            // HEADERS is the only small fragment (count 1 of max 2). If the large CONTINUATION frames below were
+            // counted as well, the second one would be rejected.
+            int largeFragment = MAX_FRAME_SIZE_LOWER_BOUND / 2;
+            for (int i = 0; i < 3; i++) {
+                writeFrameHeader(input, largeFragment, CONTINUATION, new Http2Flags().endOfHeaders(false), streamId);
+                for (int j = 0; j < largeFragment; j++) {
+                    // 0x82 == HPACK indexed header field ":method: GET"
+                    input.writeByte(0x82);
+                }
+            }
+            frameReader.readFrame(ctx, input, listener);
+            assertEquals(0, input.readableBytes());
+            verify(listener, never()).onHeadersRead(eq(ctx), anyInt(), any(Http2Headers.class), anyInt(),
+                    anyBoolean());
+        } finally {
+            input.release();
+        }
+    }
+
+    @Test
     public void readUnknownFrame() throws Http2Exception {
         ByteBuf input = Unpooled.buffer();
         ByteBuf payload = Unpooled.buffer();
