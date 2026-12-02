@@ -22,6 +22,8 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.compression.DecompressionException;
 import io.netty.handler.codec.compression.SnappyFrameEncoder;
+import io.netty.handler.codec.compression.ZlibCodecFactory;
+import io.netty.handler.codec.compression.ZlibWrapper;
 import io.netty.util.CharsetUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -33,6 +35,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.netty.handler.codec.http.HttpHeaderNames.CONTENT_ENCODING;
+import static io.netty.handler.codec.http.HttpHeaderValues.GZIP;
 import static io.netty.handler.codec.http.HttpHeaderValues.SNAPPY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -354,5 +357,75 @@ public class DelegatingDecompressorFrameListenerTest {
             cause = next;
         }
         return null;
+    }
+
+    /**
+     * Regression test for CVE-2026-56819. Once the {@link EmbeddedChannel} used to decompress a stream was closed
+     * (which happens when a {@code DATA} frame with {@code endOfStream} set was processed) every further {@code DATA}
+     * frame for the same stream must be rejected without leaking the buffer, as the closed {@link EmbeddedChannel}
+     * will never release it. Otherwise a remote peer could exhaust the memory of the JVM.
+     */
+    @Test
+    public void testDataReleasedWhenDecompressorAlreadyClosed() throws Exception {
+        final List<String> dispatched = new ArrayList<String>();
+        final DelegatingDecompressorFrameListener listener =
+                new DelegatingDecompressorFrameListener(connection, recordingListener(dispatched), 0);
+        Http2Headers headers = new DefaultHttp2Headers();
+        headers.set(CONTENT_ENCODING, GZIP);
+        listener.onHeadersRead(ctx, STREAM_ID, headers, 0, false);
+
+        ByteBuf compressed = gzipFrame(FIRST_CHUNK);
+        try {
+            // endOfStream finishes, and so closes, the EmbeddedChannel that is used for the decompression.
+            listener.onDataRead(ctx, STREAM_ID, compressed, 0, true);
+        } finally {
+            releaseIfNeeded(compressed);
+        }
+        assertEquals(FIRST_CHUNK, join(dispatched));
+
+        final ByteBuf data = gzipFrame(SECOND_CHUNK);
+        try {
+            Http2Exception e = assertThrows(Http2Exception.class, new Executable() {
+                @Override
+                public void execute() throws Throwable {
+                    listener.onDataRead(ctx, STREAM_ID, data, 0, false);
+                }
+            });
+            assertEquals(Http2Error.INTERNAL_ERROR, e.error());
+            // The buffer must not have been retained, as nobody would ever release it again.
+            assertEquals(1, data.refCnt());
+        } finally {
+            releaseIfNeeded(data);
+        }
+        assertEquals(FIRST_CHUNK, join(dispatched));
+    }
+
+    private static String join(List<String> parts) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            sb.append(parts.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static ByteBuf gzipFrame(String content) {
+        EmbeddedChannel encoder = new EmbeddedChannel(ZlibCodecFactory.newZlibEncoder(ZlibWrapper.GZIP));
+        ByteBuf compressed = Unpooled.buffer();
+        try {
+            encoder.writeOutbound(Unpooled.copiedBuffer(content, CharsetUtil.US_ASCII));
+            // Finishing the encoder will also write the gzip footer.
+            encoder.finish();
+            for (;;) {
+                ByteBuf part = encoder.readOutbound();
+                if (part == null) {
+                    break;
+                }
+                compressed.writeBytes(part);
+                part.release();
+            }
+        } finally {
+            encoder.finishAndReleaseAll();
+        }
+        return compressed;
     }
 }
