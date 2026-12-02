@@ -29,6 +29,7 @@ import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.compression.Brotli;
+import io.netty.handler.codec.compression.DecompressionException;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http2.Http2TestUtil.Http2Runnable;
@@ -40,6 +41,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.mockito.invocation.InvocationOnMock;
@@ -50,12 +53,15 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.netty.handler.codec.http2.Http2CodecUtil.DEFAULT_PRIORITY_WEIGHT;
 import static io.netty.handler.codec.http2.Http2TestUtil.runInChannel;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyBoolean;
@@ -72,6 +78,9 @@ public class DataCompressionHttp2Test {
     private static final AsciiString GET = new AsciiString("GET");
     private static final AsciiString POST = new AsciiString("POST");
     private static final AsciiString PATH = new AsciiString("/some/path");
+    // Zero filled data compresses to almost nothing but expands to BOMB_SIZE again once decompressed.
+    private static final int BOMB_SIZE = 512 * 1024;
+    private static final int MAX_ALLOCATION = 64 * 1024;
 
     @Mock
     private Http2FrameListener serverListener;
@@ -89,6 +98,7 @@ public class DataCompressionHttp2Test {
     private Http2Connection clientConnection;
     private Http2ConnectionHandler clientHandler;
     private ByteArrayOutputStream serverOut;
+    private final AtomicReference<Throwable> serverError = new AtomicReference<Throwable>();
 
     @BeforeAll
     public static void beforeAllTests() throws Throwable {
@@ -414,6 +424,10 @@ public class DataCompressionHttp2Test {
     }
 
     private void bootstrapEnv(int serverOutSize) throws Exception {
+        bootstrapEnv(serverOutSize, 0);
+    }
+
+    private void bootstrapEnv(int serverOutSize, final int maxAllocation) throws Exception {
         final CountDownLatch prefaceWrittenLatch = new CountDownLatch(1);
         serverOut = new ByteArrayOutputStream(serverOutSize);
         serverLatch = new CountDownLatch(1);
@@ -466,7 +480,24 @@ public class DataCompressionHttp2Test {
                 Http2ConnectionDecoder decoder =
                         new DefaultHttp2ConnectionDecoder(serverConnection, encoder, new DefaultHttp2FrameReader());
                 Http2ConnectionHandler connectionHandler = new Http2ConnectionHandlerBuilder()
-                        .frameListener(new DelegatingDecompressorFrameListener(serverConnection, serverListener, 0))
+                        .frameListener(new DelegatingDecompressorFrameListener(
+                                serverConnection, serverListener, true, maxAllocation) {
+                            @Override
+                            public int onDataRead(ChannelHandlerContext ctx, int streamId, ByteBuf data, int padding,
+                                    boolean endOfStream) throws Http2Exception {
+                                // Remember why the stream was failed so the tests are able to assert on it. The
+                                // connection handler itself only turns the failure into a RST_STREAM frame.
+                                try {
+                                    return super.onDataRead(ctx, streamId, data, padding, endOfStream);
+                                } catch (Http2Exception e) {
+                                    serverError.compareAndSet(null, e);
+                                    throw e;
+                                } catch (RuntimeException e) {
+                                    serverError.compareAndSet(null, e);
+                                    throw e;
+                                }
+                            }
+                        })
                         .codec(decoder, encoder).build();
                 p.addLast(connectionHandler);
                 serverChannelLatch.countDown();
@@ -529,5 +560,112 @@ public class DataCompressionHttp2Test {
 
     private ChannelPromise newPromiseClient() {
         return ctxClient().newPromise();
+    }
+
+    @Test
+    public void brotliDecompressionBoundedByMaxAllocation() throws Exception {
+        // Regression test for CVE-2026-42587: a highly compressible body that decompresses far beyond the
+        // configured maxAllocation must not be delivered in full. The bound is enforced inside
+        // DelegatingDecompressorFrameListener itself, so it does not depend on a patched netty-codec.
+        final int maxAllocation = 64 * 1024;
+        final byte[] uncompressed = new byte[512 * 1024]; // zero-filled: compresses tiny, expands to 512 KiB
+        final int inputLength = uncompressed.length;
+        final ByteBuf data = Unpooled.wrappedBuffer(uncompressed);
+        bootstrapEnv(maxAllocation, maxAllocation);
+        try {
+            final Http2Headers headers = new DefaultHttp2Headers().method(POST).path(PATH)
+                    .set(HttpHeaderNames.CONTENT_ENCODING, HttpHeaderValues.BR);
+
+            runInChannel(clientChannel, new Http2Runnable() {
+                @Override
+                public void run() throws Http2Exception {
+                    clientEncoder.writeHeaders(ctxClient(), 3, headers, 0, false, newPromiseClient());
+                    clientEncoder.writeData(ctxClient(), 3, data.retain(), 0, true, newPromiseClient());
+                    clientHandler.flush(ctxClient());
+                }
+            });
+            awaitServer();
+            // Without the bound the full 512 KiB would reach the listener; with it the decompression is aborted
+            // once maxAllocation is crossed, so the delivered output stays bounded well below the bomb size.
+            assertTrue(serverOut.size() <= maxAllocation,
+                    "decompressed output " + serverOut.size() + " must be bounded by maxAllocation " + maxAllocation);
+            assertTrue(serverOut.size() < inputLength,
+                    "decompressed output " + serverOut.size() + " must be smaller than bomb size " + inputLength);
+        } finally {
+            data.release();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "gzip", "deflate", "br", "snappy", "zstd" })
+    public void decompressionBoundedByMaxAllocation(String contentEncoding) throws Exception {
+        // Regression test for CVE-2026-42587: a body that decompresses far beyond the configured maxAllocation
+        // must not be delivered to the listener. The bound is enforced inside DelegatingDecompressorFrameListener
+        // itself, so it holds for every supported content-encoding and not only for the ones whose decoder happens
+        // to enforce a limit on its own (br, snappy and zstd silently ignored maxAllocation).
+        final ByteBuf data = Unpooled.wrappedBuffer(new byte[BOMB_SIZE]);
+        bootstrapEnv(MAX_ALLOCATION, MAX_ALLOCATION);
+        try {
+            writeCompressedData(contentEncoding, data);
+            awaitServer();
+
+            DecompressionException e = findDecompressionException(serverError.get());
+            assertNotNull(e, "stream should have been failed with a DecompressionException but was: "
+                    + serverError.get());
+            assertTrue(e.getMessage().contains("maximum size"),
+                    "unexpected DecompressionException message: " + e.getMessage());
+            assertTrue(serverOut.size() <= MAX_ALLOCATION, "decompressed output " + serverOut.size() +
+                    " must be bounded by maxAllocation " + MAX_ALLOCATION);
+            assertTrue(serverOut.size() < BOMB_SIZE, "decompressed output " + serverOut.size() +
+                    " must be smaller than the bomb size " + BOMB_SIZE);
+        } finally {
+            data.release();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "gzip", "deflate", "br", "snappy", "zstd" })
+    public void decompressionUnboundedWhenMaxAllocationIsZero(String contentEncoding) throws Exception {
+        // Control for decompressionBoundedByMaxAllocation: without a limit the very same payload is decompressed
+        // and handed to the listener in full for each of these encodings.
+        final ByteBuf data = Unpooled.wrappedBuffer(new byte[BOMB_SIZE]);
+        bootstrapEnv(BOMB_SIZE, 0);
+        try {
+            writeCompressedData(contentEncoding, data);
+            awaitServer();
+
+            assertNull(serverError.get(), "stream should not have been failed but was: " + serverError.get());
+            assertEquals(BOMB_SIZE, serverOut.size());
+        } finally {
+            data.release();
+        }
+    }
+
+    private void writeCompressedData(String contentEncoding, final ByteBuf data) {
+        final Http2Headers headers = new DefaultHttp2Headers().method(POST).path(PATH)
+                .set(HttpHeaderNames.CONTENT_ENCODING, new AsciiString(contentEncoding));
+
+        runInChannel(clientChannel, new Http2Runnable() {
+            @Override
+            public void run() throws Http2Exception {
+                clientEncoder.writeHeaders(ctxClient(), 3, headers, 0, false, newPromiseClient());
+                clientEncoder.writeData(ctxClient(), 3, data.retain(), 0, true, newPromiseClient());
+                clientHandler.flush(ctxClient());
+            }
+        });
+    }
+
+    private static DecompressionException findDecompressionException(Throwable cause) {
+        while (cause != null) {
+            if (cause instanceof DecompressionException) {
+                return (DecompressionException) cause;
+            }
+            Throwable next = cause.getCause();
+            if (next == cause) {
+                break;
+            }
+            cause = next;
+        }
+        return null;
     }
 }

@@ -20,6 +20,7 @@ import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.compression.DecompressionException;
 import io.netty.handler.codec.compression.SnappyFrameEncoder;
 import io.netty.util.CharsetUtil;
 import org.junit.jupiter.api.AfterEach;
@@ -29,11 +30,14 @@ import org.junit.jupiter.api.function.Executable;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.netty.handler.codec.http.HttpHeaderNames.CONTENT_ENCODING;
 import static io.netty.handler.codec.http.HttpHeaderValues.SNAPPY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.mock;
@@ -228,5 +232,127 @@ public class DelegatingDecompressorFrameListenerTest {
             encoder.finishAndReleaseAll();
         }
         return compressed;
+    }
+
+    /**
+     * Regression test for CVE-2026-42587. A stream which decompresses into more bytes then {@code maxAllocation}
+     * must be failed instead of having the decompressed data delivered to the listener, no matter which
+     * {@code content-encoding} was used. {@code snappy} is used here as its decoder does not enforce any limit
+     * on its own.
+     */
+    @Test
+    public void testDecompressionAbortedWhenMaxAllocationIsExceeded() throws Exception {
+        final List<String> dispatched = new ArrayList<String>();
+        final AtomicInteger errors = new AtomicInteger();
+        final DelegatingDecompressorFrameListener listener =
+                newLimitedListener(recordingListener(dispatched), 16, errors);
+        initStream(listener);
+
+        final ByteBuf compressed = snappyFrames(FIRST_CHUNK, SECOND_CHUNK);
+        try {
+            Http2Exception e = assertThrows(Http2Exception.class, new Executable() {
+                @Override
+                public void execute() throws Throwable {
+                    listener.onDataRead(ctx, STREAM_ID, compressed, 0, false);
+                }
+            });
+            DecompressionException cause = findDecompressionException(e);
+            assertNotNull(cause, "stream should have been failed with a DecompressionException but was: " + e);
+            assertTrue(cause.getMessage().contains("maximum size"),
+                    "unexpected DecompressionException message: " + cause.getMessage());
+        } finally {
+            releaseIfNeeded(compressed);
+        }
+
+        assertTrue(dispatched.isEmpty(), "no decompressed data must be dispatched, but got: " + dispatched);
+        // Once the limit was hit the remaining output must be discarded silently instead of raising (and logging)
+        // the error again for every chunk that is left, otherwise a peer could use a single bomb to flood the logs.
+        assertEquals(1, errors.get());
+        // Closing the stream releases everything the decompressor still holds.
+        connection.stream(STREAM_ID).close();
+        assertAllDecompressedBuffersReleased();
+    }
+
+    @Test
+    public void testDecompressionNotAbortedBelowMaxAllocation() throws Exception {
+        final List<String> dispatched = new ArrayList<String>();
+        final AtomicInteger errors = new AtomicInteger();
+        DelegatingDecompressorFrameListener listener =
+                newLimitedListener(recordingListener(dispatched), 1024, errors);
+        initStream(listener);
+
+        ByteBuf compressed = snappyFrames(FIRST_CHUNK, SECOND_CHUNK);
+        try {
+            listener.onDataRead(ctx, STREAM_ID, compressed, 0, false);
+        } finally {
+            releaseIfNeeded(compressed);
+        }
+
+        assertEquals(0, errors.get());
+        assertEquals(2, dispatched.size());
+        assertEquals(FIRST_CHUNK, dispatched.get(0));
+        assertEquals(SECOND_CHUNK, dispatched.get(1));
+        assertAllDecompressedBuffersReleased();
+    }
+
+    private static Http2FrameListener recordingListener(final List<String> dispatched) {
+        return new Http2FrameAdapter() {
+            @Override
+            public int onDataRead(ChannelHandlerContext ctx, int streamId, ByteBuf data, int padding,
+                    boolean endOfStream) throws Http2Exception {
+                dispatched.add(data.toString(CharsetUtil.US_ASCII));
+                return data.readableBytes() + padding;
+            }
+        };
+    }
+
+    /**
+     * Creates a listener that enforces {@code maxAllocation}. Every buffer produced by the decoder is tracked (before
+     * it is seen by the limit enforcement) so we can verify that all of them are released, and every exception that
+     * is propagated through the decompressor pipeline is counted.
+     */
+    private DelegatingDecompressorFrameListener newLimitedListener(Http2FrameListener delegate, int maxAllocation,
+                                                                   final AtomicInteger errors) {
+        return new DelegatingDecompressorFrameListener(connection, delegate, true, maxAllocation) {
+            @Override
+            protected EmbeddedChannel newContentDecompressor(ChannelHandlerContext ctx, CharSequence contentEncoding)
+                    throws Http2Exception {
+                EmbeddedChannel decompressor = super.newContentDecompressor(ctx, contentEncoding);
+                if (decompressor != null) {
+                    decompressor.pipeline().addAfter(decompressor.pipeline().firstContext().name(), null,
+                            new ChannelInboundHandlerAdapter() {
+                        @Override
+                        public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+                            if (msg instanceof ByteBuf) {
+                                decompressedBuffers.add((ByteBuf) msg);
+                            }
+                            ctx.fireChannelRead(msg);
+                        }
+                    });
+                    decompressor.pipeline().addLast(new ChannelInboundHandlerAdapter() {
+                        @Override
+                        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
+                            errors.incrementAndGet();
+                            ctx.fireExceptionCaught(cause);
+                        }
+                    });
+                }
+                return decompressor;
+            }
+        };
+    }
+
+    private static DecompressionException findDecompressionException(Throwable cause) {
+        while (cause != null) {
+            if (cause instanceof DecompressionException) {
+                return (DecompressionException) cause;
+            }
+            Throwable next = cause.getCause();
+            if (next == cause) {
+                break;
+            }
+            cause = next;
+        }
+        return null;
     }
 }
